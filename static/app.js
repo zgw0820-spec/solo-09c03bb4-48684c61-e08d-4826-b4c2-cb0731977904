@@ -446,6 +446,12 @@
     renderBatches(report, report.dataset.feature_names);
     renderFailure(report);
 
+    // 通知同页的「换采集器」工作台：常规训练成功后服务端已登记新模型版本。
+    if (window.CollectorWorkbench && typeof window.CollectorWorkbench.onTrainingReported === "function") {
+      try { window.CollectorWorkbench.onTrainingReported(report); }
+      catch (err) { console.error("collector hook error:", err); }
+    }
+
     $("resultArea").scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -545,6 +551,14 @@
     $("batchSizeRange").value = ds.suggested_batch_size;
     $("batchSizeInput").value = ds.suggested_batch_size;
   }
+
+  // 暴露工具给同页的 collector.js（经典脚本共享全局作用域）。
+  window.VibLab = { api, esc, fmtNum, fmtLoss, toast, copyText };
+
+  // 采集器面板的「重训常规模型」按钮复用主训练渲染。
+  window.addEventListener("vib:trained", (e) => {
+    if (e && e.detail) renderReport(e.detail);
+  });
 
   document.addEventListener("DOMContentLoaded", init);
 })();

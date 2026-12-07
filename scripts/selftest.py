@@ -27,6 +27,11 @@ sys.path.insert(0, str(ROOT))
 
 from app.engine import run_replay, run_training  # noqa: E402
 from app.samples import get_dataset  # noqa: E402
+from app.collector import (  # noqa: E402
+    CollectorService,
+    CollectorValidationError,
+    build_demo_payloads,
+)
 
 PORT = int(os.environ.get("SELFTEST_PORT", "8011"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -166,8 +171,189 @@ def http_checks() -> None:
           status == 200 and rn.get("status") == "completed", f"http={status}")
 
 
+def collector_engine_checks() -> None:
+    print("\n=== 1b. 换采集器引擎层断言（隔离服务实例） ===")
+    svc = CollectorService(bootstrap=True)
+    st = svc.state()
+    check("引导即登记 M1 模型与 R1 示例配方（7 通道 / 秩 4）",
+          st["active_model_id"] == "M1" and st["active_recipe_id"] == "R1"
+          and len(svc.active_recipe.channels) == 7 and svc.active_recipe.matrix_rank == 4,
+          f"{st['active_model_id']}/{st['active_recipe_id']}")
+    twin = [c for c in svc.recipe_summary(svc.active_recipe)["channels"]
+            if c["name"] == "ch_mix_redundant_twin"][0]
+    check("冗余孪生通道被识别为成比例通道对",
+          twin["redundant"] is True and twin["partners"] == ["ch_mix_redundant"])
+
+    demo = build_demo_payloads(svc.active_model)
+    jm = svc.create_job(demo["missing_batch"])
+    svc.process_job(jm.id)
+    check("缺测样例批：4 出分 + 1 信息不足，得分与标定一致",
+          jm.counts == {"total": 5, "scored": 4, "conflict": 0, "insufficient": 1, "error": 0}
+          and all(jm.results[i]["status"] == e["status"]
+                  and (e["score"] is None or abs(jm.results[i]["score"] - e["score"]) < 1e-9)
+                  for i, e in enumerate(demo["expectations"]["missing_batch"])),
+          str(jm.counts))
+
+    jc = svc.create_job(demo["conflict_batch"])
+    svc.process_job(jc.id)
+    check("冲突样例批：2 冲突 + 1 相容对照，首行定位孪生通道",
+          jc.counts["conflict"] == 2 and jc.counts["scored"] == 1
+          and jc.results[0]["conflict"]["suspect_channels"]
+          == ["ch_mix_redundant", "ch_mix_redundant_twin"],
+          str(jc.counts))
+
+    before = svc.active_recipe_id
+    try:
+        svc.submit_recipe({"channels": [{"name": "bad", "coefficients": [1, 0, 0]}]})
+        check("非法配方抛错且原配方继续生效", False, "未抛异常")
+    except CollectorValidationError:
+        check("非法配方抛错且原配方继续生效", svc.active_recipe_id == before
+              and bool(svc.failed_attempts))
+
+    old_job = svc.create_job(demo["missing_batch"])
+    svc.submit_recipe({"name": "变更配方", "channels": [
+        {"name": n, "coefficients": [3 if j == i else 0 for j in range(4)], "offset": 0.5}
+        for i, n in enumerate(["ch_rms_velocity", "ch_peak_accel",
+                               "ch_crest_factor", "ch_dominant_freq"])
+    ] + [
+        {"name": "ch_model_score_probe", "coefficients": [9, 9, 9, 9], "offset": 1},
+        {"name": "ch_mix_redundant", "coefficients": [1, 1, 1, 1]},
+        {"name": "ch_mix_redundant_twin", "coefficients": [1, 1, 1, 1]},
+    ]})
+    svc.process_job(old_job.id)
+    check("快照隔离：换配方后旧批次仍按 R1/M1 算完且答案不变",
+          old_job.recipe.id == "R1" and old_job.model.id == "M1"
+          and old_job.counts["scored"] == 4
+          and abs(old_job.results[0]["score"]
+                  - demo["expectations"]["missing_batch"][0]["score"]) < 1e-9)
+
+
+def _wait_collector_batch(bid: str, timeout: float = 20.0) -> dict:
+    start = time.time()
+    while time.time() - start < timeout:
+        status, body = http("GET", f"/api/collector/batches/{bid}", timeout=5)
+        if status == 200:
+            d = json.loads(body)
+            if d.get("status") in ("done", "failed"):
+                return d
+        time.sleep(0.1)
+    raise RuntimeError(f"collector batch {bid} not finished")
+
+
+def collector_http_checks() -> None:
+    print("\n=== 2b. 换采集器真实 HTTP 核验 ===")
+    status, body = http("GET", "/api/collector/state")
+    st = json.loads(body) if status == 200 else {}
+    check("GET /api/collector/state -> 200 且含 M#/R# 与 16 路上限",
+          status == 200 and bool(st.get("active_model_id")) and bool(st.get("active_recipe_id"))
+          and st.get("limits", {}).get("max_channels") == 16,
+          f"http={status} {st.get('active_model_id')}/{st.get('active_recipe_id')}")
+
+    status, page = http("GET", "/")
+    check("网页含采集器工作台区块", status == 200 and 'id="collectorWorkbench"' in page)
+    status, js = http("GET", "/static/collector.js")
+    check("GET /static/collector.js -> 200 且含提交逻辑",
+          status == 200 and "cwSubmitBatch" in js and "/api/collector" in js)
+    status, css = http("GET", "/static/styles.css")
+    check("样式含采集器行状态类 cw-row-conflict", status == 200 and "cw-row-conflict" in css)
+
+    status, body = http("GET", "/api/collector/demo")
+    demo = json.loads(body) if status == 200 else {}
+    check("GET /api/collector/demo -> 200 且含两批样例",
+          status == 200 and len(demo.get("recipe", {}).get("channels", [])) == 7
+          and len(demo.get("missing_batch", {}).get("rows", [])) == 5
+          and len(demo.get("conflict_batch", {}).get("rows", [])) == 3,
+          f"model={demo.get('model_id')}")
+
+    status, body = http("POST", "/api/collector/recipes", demo.get("recipe", {}))
+    rr = json.loads(body) if status == 201 else {}
+    recipe_id = rr.get("recipe", {}).get("recipe_id")
+    check("POST /api/collector/recipes 示例配方 -> 201 并成为生效配方",
+          status == 201 and bool(recipe_id) and rr.get("active_recipe_id") == recipe_id,
+          f"http={status} rid={recipe_id}")
+
+    status, body = http("POST", "/api/collector/recipes/validate", demo.get("recipe", {}))
+    vr = json.loads(body) if status == 200 else {}
+    check("POST /recipes/validate 仅校验 -> 200 秩 4 且识别孪生冗余",
+          status == 200 and vr.get("analysis", {}).get("matrix_rank") == 4
+          and any(x["name"] == "ch_mix_redundant_twin" and x["partners"] == ["ch_mix_redundant"]
+                  for x in vr.get("analysis", {}).get("redundant_channels", [])),
+          f"http={status}")
+
+    status, body = http("POST", "/api/collector/recipes",
+                        {"name": "坏配方", "channels": [{"name": "x", "coefficients": [1, 0, 0]}]})
+    check("系数长度错误配方 -> 422（原配方继续生效）", status == 422)
+    status, body = http("GET", "/api/collector/state")
+    st2 = json.loads(body)
+    check("校验失败后 active_recipe_id 不变且失败留痕",
+          st2.get("active_recipe_id") == recipe_id and bool(st2.get("failed_attempts")),
+          f"active={st2.get('active_recipe_id')}")
+
+    status, body = http("POST", "/api/collector/recipes",
+                        {"channels": [{"name": f"c{i}", "coefficients": [1, 0, 0, 0]} for i in range(17)]})
+    check("17 路配方 -> 422（最多 16 路）", status == 422, f"http={status}")
+
+    status, body = http("POST", "/api/collector/batches", demo.get("missing_batch", {}))
+    acc = json.loads(body) if status == 202 else {}
+    bid_m = acc.get("batch_id")
+    check("POST /batches 缺测样例 -> 202 且接单锁定 M#/R#",
+          status == 202 and bool(bid_m) and acc.get("recipe_id") == recipe_id
+          and bool(acc.get("model_id")), f"{bid_m} {acc.get('model_id')}/{acc.get('recipe_id')}")
+    dm = _wait_collector_batch(bid_m)
+    check("缺测批处理完成：4 出分 / 1 信息不足",
+          dm.get("status") == "done" and dm.get("counts") ==
+          {"total": 5, "scored": 4, "conflict": 0, "insufficient": 1, "error": 0},
+          str(dm.get("counts")))
+    status, body = http("GET", f"/api/collector/batches/{bid_m}/rows?status=scored&limit=100")
+    srows = json.loads(body) if status == 200 else {}
+    score_ok = True
+    for exp in demo.get("expectations", {}).get("missing_batch", []):
+        if exp["status"] != "scored":
+            continue
+        hit = next((r for r in srows.get("rows", []) if r.get("row_id") == exp["row_id"]), None)
+        if not hit or abs(hit["score"] - exp["score"]) > 1e-9:
+            score_ok = False
+    check("缺测出分行得分与按真实权重的标定值一致", score_ok and srows.get("filtered_total") == 4)
+
+    status, body = http("POST", "/api/collector/batches", demo.get("conflict_batch", {}))
+    bid_c = json.loads(body).get("batch_id") if status == 202 else None
+    dc = _wait_collector_batch(bid_c)
+    check("冲突批处理完成：2 冲突 / 1 出分",
+          dc.get("counts", {}).get("conflict") == 2 and dc.get("counts", {}).get("scored") == 1,
+          str(dc.get("counts")))
+    status, body = http("GET", f"/api/collector/batches/{bid_c}/rows?status=conflict")
+    crows = json.loads(body)
+    c0 = crows["rows"][0]
+    check("冲突行定位到冗余孪生通道对",
+          crows.get("filtered_total") == 2
+          and c0.get("conflict", {}).get("suspect_channels")
+          == ["ch_mix_redundant", "ch_mix_redundant_twin"])
+
+    status, _ = http("GET", f"/api/collector/batches/{bid_c}/export?format=csv")
+    check("批次 CSV 导出 -> 200", status == 200, f"http={status}")
+    status, body = http("POST", "/api/collector/batches",
+                        {"rows": [{"readings": {"ghost_channel": 1}}]})
+    check("未知通道名批次 -> 400", status == 400 and "ghost_channel" in body)
+
+    # 重训联动：新模型版本激活，旧批次保留原编号。
+    old_model = dm.get("model_id")
+    status, body = http("POST", "/api/train", {
+        "dataset_key": "vibration_normal", "batch_size": 8,
+        "learning_rate": 0.00003, "momentum": 0.9})
+    tr = json.loads(body) if status == 200 else {}
+    check("采集器流程中重训常规集 -> 200 completed",
+          status == 200 and tr.get("status") == "completed")
+    status, body = http("GET", "/api/collector/state")
+    st3 = json.loads(body)
+    check("重训后激活新模型编号，旧批次仍锁定旧 M#/R#",
+          st3.get("active_model_id") != old_model
+          and dm.get("model_id") == old_model and dm.get("recipe_id") == recipe_id,
+          f"old={old_model} new={st3.get('active_model_id')}")
+
+
 def main() -> int:
     engine_checks()
+    collector_engine_checks()
 
     print(f"\n=== 3. 启动 uvicorn（端口 {PORT}） ===")
     proc = subprocess.Popen(
@@ -186,6 +372,7 @@ def main() -> int:
             return 1
         check("uvicorn 已启动并通过 /api/health 轮询", True)
         http_checks()
+        collector_http_checks()
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .collector import collector_service
+from .collector_routes import router as collector_router
 from .engine import MAX_BATCH_SIZE, dataset_overview, run_replay, run_training
 from .samples import get_dataset, list_datasets
 
@@ -24,16 +26,20 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
 app = FastAPI(
-    title="设备振动模型 · float16 梯度溢出复现台",
-    version="1.0.0",
+    title="设备振动模型 · float16 梯度溢出复现台（含换采集器配方出分）",
+    version="1.1.0",
     description=(
         "选择内置设备振动样本、设置每批样本数（1..8），用 NumPy/CPU 运行带动量的"
         "线性回归；梯度按样本原顺序以 float16 累加。首次溢出时保留批前权重与动量，"
         "穷举并展示能在批前状态复现溢出的最少样本编号，支持网页按原相对顺序重放核实。"
+        "另含「换采集器」工作台：填写最多 16 路通道配方（原传感器特征线性组合加零偏），"
+        "按通道名提交可缺测的数千行批次，自动判定冲突 / 信息不足 / 出分，"
+        "批次锁定接单时的模型与配方版本，换配方或重训不影响在途批次。"
     ),
 )
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.include_router(collector_router)
 
 
 class TrainRequest(BaseModel):
@@ -70,6 +76,12 @@ def health() -> dict[str, Any]:
         "accum_dtype": "float16",
         "fp16_max_finite": float(np.finfo(np.float16).max),
         "datasets": [ds.key for ds in list_datasets()],
+        "collector": {
+            "active_model_id": collector_service.active_model_id,
+            "active_recipe_id": collector_service.active_recipe_id,
+            "tracked_batches": len(collector_service.jobs),
+            "max_channels": 16,
+        },
     }
 
 
@@ -92,7 +104,7 @@ def api_train(req: TrainRequest) -> dict[str, Any]:
     if ds is None:
         raise HTTPException(status_code=404, detail=f"未知内置样本集: {req.dataset_key}")
     try:
-        return run_training(
+        report = run_training(
             ds,
             batch_size=req.batch_size,
             learning_rate=req.learning_rate,
@@ -101,6 +113,11 @@ def api_train(req: TrainRequest) -> dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # 常规工况训练成功 -> 登记为一个新的不可变模型版本并激活；
+    # 已受理批次持有旧模型快照，不受影响（换采集器工作台的版本语义）。
+    if report.get("status") == "completed":
+        collector_service.register_from_report(ds, report, source="api-train")
+    return report
 
 
 @app.post("/api/replay")

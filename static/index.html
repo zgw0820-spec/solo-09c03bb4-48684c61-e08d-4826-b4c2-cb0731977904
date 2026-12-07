@@ -25,6 +25,7 @@
         <span class="badge badge-ok">NumPy CPU</span>
         <span class="badge badge-warn">fp16 累加</span>
         <span class="badge badge-info">批大小 ≤ 8</span>
+        <a class="badge badge-info cw-anchor-badge" href="#collectorWorkbench">🔌 换采集器出分</a>
       </div>
     </div>
   </header>
@@ -189,6 +190,120 @@
     </section>
   </main>
 
+  <!-- ===================== 换采集器工作台（通道配方 / 缺测出分 / 冗余冲突） ===================== -->
+  <section id="collectorWorkbench" class="collector-section" aria-labelledby="cwTitle">
+    <div class="cw-container">
+      <div class="cw-head">
+        <h2 id="cwTitle">🔌 换采集器验证 · 通道配方反演原特征 · 沿用训练模型出分</h2>
+        <p class="cw-sub">
+          常规工况训练成功后，维护员可在下方填写新采集器的<strong>通道配方</strong>：
+          每路通道 = 原传感器特征的线性组合 + 零偏（最多 <strong>16 路</strong>）。
+          按通道名连续提交多批读数，每批可达数千行，各行可缺不同通道。
+          一行读数互相矛盾 → <span class="cw-tag cw-tag-conflict">冲突</span>；
+          读数相容且所有可行原特征都给出同一预测时，才按训练权重和截距
+          <span class="cw-tag cw-tag-scored">出分</span>，否则提示
+          <span class="cw-tag cw-tag-insufficient">信息不足</span>。
+          每批标明<strong>接单时</strong>的模型编号 <code>M#</code> 与生效配方编号 <code>R#</code>；
+          更换配方或重训后，在途批次仍用原组合算完；新配方校验失败时原配方继续生效。
+        </p>
+      </div>
+
+      <div class="cw-rules">
+        <div class="cw-rule"><span class="cw-rule-no">1</span><div><b>通道配方</b><br /><code>c_i = Σ_j A_ij · x_j + d_i</code>（x 为训练模型的 4 个原传感器特征）</div></div>
+        <div class="cw-rule"><span class="cw-rule-no">2</span><div><b>每行变约束</b><br />已报通道 → <code>A_obs · x = c_obs − d_obs</code>；方程组无解即冲突</div></div>
+        <div class="cw-rule"><span class="cw-rule-no">3</span><div><b>出分判据</b><br />相容且 <code>w ∈ row(A_obs)</code>：<code>ŷ = w·x + b0</code>；否则信息不足</div></div>
+      </div>
+
+      <div class="cw-grid">
+        <!-- 左列：模型版本 + 配方编辑 -->
+        <div class="cw-col cw-left">
+          <div class="card cw-card">
+            <h3 class="card-title">① 当前生效模型（训练权重 + 截距）</h3>
+            <div id="cwModelCard" class="cw-model-card"><span class="muted">正在加载模型状态…</span></div>
+            <button id="cwTrainNormalBtn" class="btn btn-primary btn-block">用「常规工况」默认参数重训并启用新模型版本</button>
+            <p class="tiny-note">
+              点击上方训练台的「开始训练」并选择 <code>vibration_normal</code> 完成后，同样会登记新模型版本。
+              每次成功训练生成不可变 <code>M#</code>；已受理批次永久锁定接单时的模型编号。
+            </p>
+          </div>
+
+          <div class="card cw-card">
+            <h3 class="card-title">② 新采集器通道配方 <span class="muted">（每路系数对应左侧模型的原特征，最多 16 路）</span></h3>
+            <div id="cwRecipeForm" class="cw-recipe-form"></div>
+            <div class="cw-recipe-actions">
+              <button id="cwAddChannelBtn" type="button" class="btn btn-small btn-ghost">＋ 添加通道</button>
+              <button id="cwLoadDemoRecipeBtn" type="button" class="btn btn-small btn-ghost">载入内置示例配方</button>
+              <button id="cwValidateRecipeBtn" type="button" class="btn btn-small btn-ghost">仅校验分析</button>
+              <button id="cwSubmitRecipeBtn" type="button" class="btn btn-small btn-primary">校验并生效配方</button>
+            </div>
+            <div id="cwRecipeMsg" class="cw-msg" hidden></div>
+            <div id="cwActiveRecipeCard" class="cw-active-recipe"></div>
+            <details class="cw-history">
+              <summary>配方版本与校验失败记录</summary>
+              <div id="cwRecipeHistory"></div>
+            </details>
+          </div>
+        </div>
+
+        <!-- 右列：批次录入 + 批次历史 + 行结果 -->
+        <div class="cw-col cw-right">
+          <div class="card cw-card">
+            <h3 class="card-title">③ 按通道名提交读数批次</h3>
+            <input id="cwBatchName" class="control cw-batch-name" type="text" maxlength="120"
+                   placeholder="批次备注（可选，如：2026-12-07 新采集器首测）" />
+            <div class="cw-sample-btns">
+              <button id="cwLoadMissingBtn" type="button" class="btn btn-small btn-ghost">📥 载入样例：缺测仍可出分</button>
+              <button id="cwLoadConflictBtn" type="button" class="btn btn-small btn-ghost">📥 载入样例：冗余通道冲突</button>
+              <button id="cwRunDemoAllBtn" type="button" class="btn btn-small btn-ok-solid">▶ 一键运行内置样例</button>
+            </div>
+            <textarea id="cwBatchJson" class="cw-json" spellcheck="false"
+              placeholder='粘贴批次 JSON，例如：&#10;{&#10;  "batch_name": "可选备注",&#10;  "rows": [&#10;    {"row_id": "r1", "readings": {"ch_model_score_probe": 5.35}}&#10;  ]&#10;}&#10;缺测通道直接不写键（或给 null）；每行可只报部分通道；单批最多 20000 行。'></textarea>
+            <div class="cw-submit-row">
+              <button id="cwSubmitBatchBtn" type="button" class="btn btn-primary">接单并处理批次</button>
+              <span id="cwBatchSubmitMsg" class="tiny-note"></span>
+            </div>
+          </div>
+
+          <div class="card cw-card">
+            <h3 class="card-title">批次记录 <span class="muted">（每条标明接单时的模型 / 配方编号）</span></h3>
+            <div id="cwBatchList" class="cw-batch-list"></div>
+          </div>
+
+          <div class="card cw-card" id="cwResultCard" hidden>
+            <h3 class="card-title">批次行结果 <span id="cwResultTitle" class="muted"></span></h3>
+            <div id="cwResultSummary"></div>
+            <div class="cw-row-filter" id="cwRowFilter">
+              <button type="button" data-filter="all" class="cw-filter-btn active">全部</button>
+              <button type="button" data-filter="scored" class="cw-filter-btn">出分</button>
+              <button type="button" data-filter="conflict" class="cw-filter-btn">冲突</button>
+              <button type="button" data-filter="insufficient" class="cw-filter-btn">信息不足</button>
+              <button type="button" data-filter="error" class="cw-filter-btn">异常</button>
+              <span class="cw-filter-spacer"></span>
+              <button id="cwRefreshRowsBtn" type="button" class="btn btn-small btn-ghost">刷新</button>
+              <a id="cwExportCsvBtn" class="btn btn-small btn-ghost" href="#" download>下载 CSV</a>
+            </div>
+            <div class="table-scroll cw-rows-scroll">
+              <table class="data-table cw-rows-table" id="cwRowsTable">
+                <thead></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="cw-pager">
+              <button id="cwPrevPageBtn" type="button" class="btn btn-small btn-ghost">← 上一页</button>
+              <span id="cwPagerInfo" class="tiny-note"></span>
+              <button id="cwNextPageBtn" type="button" class="btn btn-small btn-ghost">下一页 →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer class="cw-foot">
+        采集器换型判定 · FastAPI + NumPy/SVD · 原生 JS（无外部 CDN / 无构建）· 同一 Docker Compose 服务（端口 8000）
+      </footer>
+    </div>
+  </section>
+
   <script src="/static/app.js"></script>
+  <script src="/static/collector.js"></script>
 </body>
 </html>
